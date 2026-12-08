@@ -1,0 +1,14 @@
+[Unit]
+Description=Qwen4-35B-A3B local llama-server (Steam Deck Vulkan UMA, on-demand)
+After=network.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=simple
+ExecStart=@SCRIPT_PATH@ @MODE@ --port 18080
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 180); do curl -sf http://127.0.0.1:18080/health >/dev/null 2>&1 && exit 0; sleep 0.5; done; exit 1'
+Restart=no
+TimeoutStartSec=120
+TimeoutStopSec=15
+KillSignal=SIGTERM
+SuccessExitStatus=0 143 SIGTERM

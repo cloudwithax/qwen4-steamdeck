@@ -1,0 +1,253 @@
+diff --git a/common/common.h b/common/common.h
+index 7e2741c91..a04abc440 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -425,7 +425,18 @@ struct common_params_speculative {
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+         });
+ 
+-        return needs_rs_seq ? draft.n_max : 0u;
++        if (!needs_rs_seq) {
++            return 0u;
++        }
++
++        uint32_t n = (uint32_t) std::max(0, draft.n_max);
++        // When ngram-mod is explicitly capped <= 16 alongside a drafter (e.g. Qwen4 rs_replay),
++        // cover its drafts in n_rs_seq to avoid 70 MiB GDN checkpoint copies on code-edit hits.
++        if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != types.end() &&
++                ngram_mod.n_max > 0 && ngram_mod.n_max <= 16) {
++            n = std::max(n, (uint32_t) ngram_mod.n_max);
++        }
++        return n;
+     }
+ };
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4485e4436..57a96b71b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -639,6 +639,8 @@ llama_context::~llama_context() {
+         }
+     }
+     ggml_opt_free(opt_ctx);
++    // Destroy MoE cache while backends (e.g. Vulkan command pools) are still alive.
++    moe_cache.reset();
+ }
+ 
+ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
+@@ -828,11 +830,16 @@ void llama_context::sched_reserve() {
+     int n_inputs_tg        = -1;
+     int n_input_tensors_tg = -1;
+ 
+-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
++    // DFlash token-decode batches (which run lm_head) never exceed block_size * n_seqs; reserving
++    // at full n_ubatch allocates hundreds of MiB for unused logits rows (e.g. 512 x 248K = 508 MiB).
++    const uint32_t n_tokens_res = (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_block_size > 0)
++        ? std::min<uint32_t>(n_tokens, std::max<uint32_t>(model.hparams.dflash_block_size * n_seqs, 32u))
++        : n_tokens;
++    const uint32_t n_outputs_pp = std::min(n_tokens_res, cparams.n_outputs_max);
+ 
+     // reserve pp (prompt processing) graph first so that buffers are only allocated once
+     {
+-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
++        auto * gf = graph_reserve(n_tokens_res, n_seqs, n_outputs_pp, mctx.get(),
+                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
+         if (!gf) {
+             if (cparams.pipeline_parallel) {
+@@ -843,7 +850,7 @@ void llama_context::sched_reserve() {
+                     /*.parallel   =*/ false,
+                     /*.op_offload =*/ cparams.op_offload,
+                 });
+-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
++                gf = graph_reserve(n_tokens_res, n_seqs, n_outputs_pp, mctx.get());
+             }
+             if (!gf) {
+                 throw std::runtime_error("failed to allocate compute pp buffers");
+@@ -889,7 +896,7 @@ void llama_context::sched_reserve() {
+                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                 break;
+             default:
+-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
++                gf = graph_reserve(n_tokens_res, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+         };
+ 
+         if (!gf) {
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 04749dfad..1171e907e 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -558,17 +558,41 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+ 
+ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+     auto * output = get_lm_head(*this, model);
+-    cur = build_lora_mm(output, cur);
++    static const int64_t draft_vocab = []() -> int64_t {
++        const char * env = std::getenv("LLAMA_QWEN4_DRAFT_VOCAB");
++        return env ? std::atoll(env) : 32768;
++    }();
++    constexpr int64_t qwen4_spc_beg = 248044;
++    constexpr int64_t qwen4_spc_cnt = 33; // 248044..248076
++    const bool use_qwen4_short = !model.output && !model.d2t && draft_vocab > 0 &&
++        output->ne[1] == 248320 && draft_vocab < qwen4_spc_beg;
++    if (use_qwen4_short) {
++        ggml_tensor * w_top = ggml_view_2d(ctx0, output, output->ne[0], draft_vocab, output->nb[1], 0);
++        ggml_tensor * w_spc = ggml_view_2d(ctx0, output, output->ne[0], qwen4_spc_cnt, output->nb[1], qwen4_spc_beg * output->nb[1]);
++        ggml_tensor * l_top = build_lora_mm(w_top, cur);
++        ggml_tensor * l_spc = build_lora_mm(w_spc, cur);
++        if (model.dflash_selector_hidden) {
++            // DFlash2 selector consumes logits directly; keep compact [draft_vocab + spc_cnt, B]
++            // so ggml_top_k scans ~7.6x fewer elements and avoids allocating a 248K-wide buffer.
++            cur = ggml_concat(ctx0, l_top, l_spc, 0);
++        } else {
++            ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, output->ne[1], cur->ne[1]), -INFINITY);
++            full = ggml_set_2d_inplace(ctx0, full, l_top, full->nb[1], 0);
++            cur  = ggml_set_2d(ctx0, full, l_spc, full->nb[1], qwen4_spc_beg * sizeof(float));
++        }
++    } else {
++        cur = build_lora_mm(output, cur);
++    }
+ 
+     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
+-    if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
++    if (!model.d2t && !use_qwen4_short && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+         cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+     }
+ 
+     // DFlash2 feeds these logits to the selector, so they need the target's output
+     // transforms; DFlash1 and DSpark read them through the sampler instead
+     if (model.dflash_selector_hidden) {
+-        if (hparams.f_logit_scale != 0.0f) {
++        if (hparams.f_logit_scale != 0.0f && hparams.f_logit_scale != 1.0f) {
+             cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
+         }
+         if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_softcap_post) {
+@@ -594,7 +618,11 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+         cur = ggml_reshape_2d(ctx0, cur, n_vocab, n_outputs);
+     }
+     cb(cur, "result_output", -1);
+-    res->t_logits = cur;
++    // DFlash2 compact short-vocab logits are consumed only by build_dflash2_selector; do not
++    // expose a non-n_vocab tensor as res->t_logits.
++    if (!(use_qwen4_short && model.dflash_selector_hidden)) {
++        res->t_logits = cur;
++    }
+ 
+     return cur;
+ }
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+index c37e962b9..6dbfa8c2a 100644
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -117,7 +117,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+ 
+ // DFlash2 selector: top-k candidates per block position plus the pairwise
+ // transition scores, packed into the nextn output slot for the CPU-side walk.
+-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
++static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * logits) {
+     ggml_context * ctx0 = g.ctx0;
+     auto         & res  = g.res;
+ 
+@@ -129,7 +129,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+     const int64_t rank     = hparams.dflash_selector_rank;
+     const int64_t n_blocks = g.ubatch.n_seqs_unq;
+     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
+-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
++    GGML_ASSERT(logits != nullptr && logits->ne[1] == n_tokens);
+     if (!tokens) {
+         return;
+     }
+@@ -138,10 +138,24 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
+     const int64_t row_used   = top_k + top_k * top_k;
+ 
+-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
+-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
++    ggml_tensor * candidates  = ggml_top_k(ctx0, logits, top_k);
++    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_tokens);
+     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
+             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
++
++    // If logits used compact Qwen4 short vocab ([0..draft_vocab-1] | [248044..248076]),
++    // remap special-token indices >= draft_vocab back to real target token IDs.
++    constexpr int64_t qwen4_spc_beg = 248044;
++    constexpr int64_t qwen4_spc_cnt = 33;
++    if (logits->ne[0] < (int64_t) model.vocab.n_tokens() && (int64_t) model.vocab.n_tokens() == 248320 &&
++            logits->ne[0] > qwen4_spc_cnt) {
++        const int64_t draft_vocab = logits->ne[0] - qwen4_spc_cnt;
++        ggml_tensor * cand_f = ggml_cast(ctx0, candidates, GGML_TYPE_F32);
++        ggml_tensor * is_spc = ggml_step(ctx0, ggml_scale_bias(ctx0, cand_f, 1.0f, -float(draft_vocab) + 0.5f));
++        cand_f = ggml_add(ctx0, cand_f, ggml_scale(ctx0, is_spc, float(qwen4_spc_beg - draft_vocab)));
++        candidates = ggml_cast(ctx0, cand_f, GGML_TYPE_I32);
++    }
++
+     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+ 
+     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
+@@ -222,7 +236,7 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
+     ggml_tensor * inp_tokens = build_inp_tokens();
+     ggml_tensor * cur        = build_layers(inp_tokens);
+ 
+-    build_logits(cur);
++    ggml_tensor * logits = build_logits(cur);
+ 
+-    build_dflash2_selector(*this, model, inp_tokens);
++    build_dflash2_selector(*this, model, inp_tokens, logits);
+ }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 215b78acb..3ffdfadc3 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -505,12 +505,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_build_forward_expand(gf, res_hc);
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+-            res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+-            cb(res->t_layer_inp[il], "layer_inp", il);
+-            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+-        }
+-
+         if (hparams.is_ple(il)) {
+             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
+         }
+@@ -524,6 +518,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 il);
+         ggml_tensor * cur = attn_mix.cur;
+ 
++        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++            res->t_layer_inp[il] = cur;
++            cb(res->t_layer_inp[il], "layer_inp", il);
++        }
++
+         ggml_build_forward_expand(gf, cur);
+ 
+         if (hparams.is_recr(il)) {
+@@ -677,7 +676,27 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    // qwengine-style reduced-vocab draft head: Qwen4 BPE ranks 0..N-1 are the highest-frequency
++    // tokens and control specials (<|im_end|>, </think>, <tool_call>, ...) live contiguously at
++    // 248044..248076. Projecting only those zero-copy views cuts draft lm_head bandwidth ~7.6x
++    // while target verification still uses the full 248,320-row lm_head (100% exact outputs).
++    static const int64_t draft_vocab = []() -> int64_t {
++        const char * env = std::getenv("LLAMA_QWEN4_DRAFT_VOCAB");
++        return env ? std::atoll(env) : 32768;
++    }();
++    constexpr int64_t qwen4_spc_beg = 248044;
++    constexpr int64_t qwen4_spc_cnt = 33; // 248044..248076
++    if (draft_vocab > 0 && model.output->ne[1] == 248320 && draft_vocab < qwen4_spc_beg) {
++        ggml_tensor * w_top = ggml_view_2d(ctx0, model.output, model.output->ne[0], draft_vocab, model.output->nb[1], 0);
++        ggml_tensor * w_spc = ggml_view_2d(ctx0, model.output, model.output->ne[0], qwen4_spc_cnt, model.output->nb[1], qwen4_spc_beg * model.output->nb[1]);
++        ggml_tensor * l_top = build_lora_mm(w_top, cur);
++        ggml_tensor * l_spc = build_lora_mm(w_spc, cur);
++        ggml_tensor * full  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.output->ne[1], cur->ne[1]), -INFINITY);
++        full = ggml_set_2d_inplace(ctx0, full, l_top, full->nb[1], 0);
++        cur  = ggml_set_2d(ctx0, full, l_spc, full->nb[1], qwen4_spc_beg * sizeof(float));
++    } else {
++        cur = build_lora_mm(model.output, cur);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }

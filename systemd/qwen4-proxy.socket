@@ -1,0 +1,9 @@
+[Unit]
+Description=On-demand socket for Qwen4-35B-A3B (127.0.0.1:8080)
+
+[Socket]
+ListenStream=127.0.0.1:8080
+ReusePort=yes
+
+[Install]
+WantedBy=sockets.target
